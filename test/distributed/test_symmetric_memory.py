@@ -1865,6 +1865,26 @@ _FLY_RS_SHAPES = {
 }
 
 
+_FLY_FP8 = torch.float8_e4m3fn
+# fp8 shapes: as above, with K a multiple of 128 and at least 256 (two fp8 K tiles)
+_FLY_FP8_AG_SHAPES = {
+    "k512_n768_col": (8192, 512, 768, "col"),
+    "k1152_n1280_row": (16384, 1152, 1280, "row"),
+}
+_FLY_FP8_RS_SHAPES = {
+    "row": {
+        8: (2048, 256, 1024, "row"),
+        4: (4096, 256, 256, "row"),
+        2: (8192, 256, 256, "row"),
+    },
+    "col": {
+        8: (4096, 640, 3072, "col"),
+        4: (8192, 640, 768, "col"),
+        2: (8192, 640, 768, "col"),
+    },
+}
+
+
 def _fly_weight(k, n, lay, device=device_type):
     """B [K, N]: W.t() (strides (1, K)) or row-major."""
     if lay == "col":
@@ -2776,6 +2796,235 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
             self._fly_check_ag(A_shard, [B], 1, ag, mm, True)
             self._fly_check_rs(A, Br, 1, out)
 
+    def _fly_fp8_inputs(self, rows, k, n, lay, scale_mode):
+        """fp8 A [rows, K] and B [K, N] (W.t() or row-major) with their scales: row-wise (A [rows, 1], B [1, N]) or
+        tensor-wise (A a per-rank scalar, B one scalar)."""
+        a = torch.randn(rows, k, device=device_type) * (self.rank + 1)
+        w = torch.randn(n, k, device=device_type)
+        if scale_mode == "tensor":
+            sa, sw = a.abs().amax() / 448, w.abs().amax() / 448
+        else:
+            sa, sw = (
+                a.abs().amax(-1, keepdim=True) / 448,
+                w.abs().amax(-1, keepdim=True) / 448,
+            )
+        aq, wq = (a / sa).to(_FLY_FP8), (w / sw).to(_FLY_FP8)
+        B = wq.t() if lay == "col" else wq.t().contiguous()
+        return aq, sa.float(), B, sw.t().float() if scale_mode == "row" else sw.float()
+
+    def _fly_scaling(self, scale_mode):
+        kind = ScalingType.TensorWise if scale_mode == "tensor" else ScalingType.RowWise
+        return kind.value, SwizzleType.NO_SWIZZLE.value
+
+    def _fly_gather(self, t, dim):
+        parts = [torch.empty_like(t.contiguous()) for _ in range(self.world_size)]
+        dist.all_gather(parts, t.contiguous())
+        return torch.cat(parts, dim)
+
+    def _fly_ag_fp8(
+        self, A_shard, B, A_scale, B_scale, scale_mode, gather_dim, flydsl=True
+    ):
+        """The op's (gathered A, [A @ B]) and the reference: the fp8 values dequantized and multiplied in fp32 (the
+        fallback's hipBLASLt takes no row-major B with row-wise scales)."""
+        kind, sw = self._fly_scaling(scale_mode)
+        args = (
+            A_shard,
+            [B],
+            A_scale,
+            kind,
+            sw,
+            [B_scale],
+            kind,
+            sw,
+            gather_dim,
+            dist.group.WORLD.group_name,
+        )
+        with mock.patch.object(
+            _fused_flydsl,
+            "all_gather_scaled_matmul",
+            wraps=_fused_flydsl.all_gather_scaled_matmul,
+        ) as fly:
+            out = torch.ops.symm_mem.fused_all_gather_scaled_matmul(
+                *args, [None], [torch.bfloat16], [False]
+            )
+        self.assertEqual(fly.call_count, int(flydsl), "FlyDSL branch")
+        ag = self._fly_gather(A_shard.view(torch.uint8), gather_dim).view(A_shard.dtype)
+        rows = A_shard.shape[gather_dim] * self.world_size
+        if A_scale.numel() == 1:  # per-rank tensor-wise scales, as each rank's rows
+            sa = self._fly_gather(A_scale.expand(*A_shard.shape[:-1], 1), gather_dim)
+        elif A_scale.shape[gather_dim] == rows:  # replicated
+            sa = A_scale
+        else:
+            sa = self._fly_gather(A_scale, gather_dim)
+        mm = (ag.float() * sa) @ (B.float() * B_scale.reshape(1, -1))
+        return out, (ag, mm)
+
+    def _fly_check_ag_fp8(self, out, ref):
+        (ag, (mm,)), (ag0, mm0) = out, ref
+        self.assertEqual(ag.view(torch.uint8), ag0.view(torch.uint8))
+        self.assertEqual(mm.shape, mm0.shape)
+        self.assertLess(((mm.float() - mm0).norm() / mm0.norm()).item(), 1e-2)
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("shape", list(_FLY_FP8_AG_SHAPES))
+    @parametrize("scale_mode", ["row", "replicated", "tensor"])
+    @parametrize("gather_dim", [0, 1])
+    @skip_if_no_flydsl
+    @mock.patch.dict(os.environ, {_FLY_ENV: "1"})
+    def test_fused_all_gather_scaled_matmul_flydsl(
+        self, shape: str, scale_mode: str, gather_dim: int
+    ) -> None:
+        self._init_flydsl()
+        m, k, n, lay = _FLY_FP8_AG_SHAPES[shape]
+        lm = m // self.world_size
+        aq, sa, B, sb = self._fly_fp8_inputs(
+            lm, k, n, lay, "tensor" if scale_mode == "tensor" else "row"
+        )
+        if scale_mode == "replicated":  # the scale of the gathered rows, on every rank
+            full = sa.new_empty(self.world_size * lm, 1)
+            dist.all_gather_into_tensor(full, sa)
+            sa = full
+        if gather_dim == 1:  # [2, lm / 2, K] restrided as the micro-pipeline pass does
+            aq = restride_A_shard_for_fused_all_gather_matmul(aq.view(2, lm // 2, k), 1)
+            if scale_mode == "row":
+                sa = sa.view(2, lm // 2, 1)
+            elif (
+                scale_mode == "replicated"
+            ):  # [2, world * lm / 2, 1]: rank r's rows of each batch entry together
+                sa = sa.view(self.world_size, 2, lm // 2, 1).movedim(0, 1).flatten(1, 2)
+        out, ref = self._fly_ag_fp8(
+            aq, B, sa, sb, "tensor" if scale_mode == "tensor" else "row", gather_dim
+        )
+        self._fly_check_ag_fp8(out, ref)
+
+    def _fly_rs_fp8(self, A, B, A_scale, B_scale, scale_mode, scatter_dim, flydsl=True):
+        """The op's output and the reference: the dequantized fp32 product summed over ranks, this rank's chunk."""
+        kind, sw = self._fly_scaling(scale_mode)
+        shape = [*A.shape[:-1], B.shape[1]]
+        args = (
+            A,
+            B,
+            A_scale,
+            kind,
+            sw,
+            B_scale,
+            kind,
+            sw,
+            "sum",
+            scatter_dim,
+            scatter_dim,
+            dist.group.WORLD.group_name,
+        )
+        with mock.patch.object(
+            _fused_flydsl,
+            "matmul_reduce_scatter_scaled",
+            wraps=_fused_flydsl.matmul_reduce_scatter_scaled,
+        ) as fly:
+            out = torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter(
+                *args, shape, out_dtype=torch.bfloat16
+            )
+        self.assertEqual(fly.call_count, int(flydsl), "FlyDSL branch")
+        full = (A.float() * A_scale) @ (B.float() * B_scale.reshape(1, -1))
+        dist.all_reduce(full)
+        return out, full.chunk(self.world_size, scatter_dim)[self.rank]
+
+    def _fly_check_rs_fp8(self, out, ref):
+        self.assertEqual(out.shape, ref.shape)
+        self.assertLess(((out.float() - ref).norm() / ref.norm()).item(), 1e-2)
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("layout", list(_FLY_FP8_RS_SHAPES))
+    @parametrize("scale_mode", ["row", "tensor"])
+    @parametrize("scatter_dim", [0, 1])
+    @skip_if_no_flydsl
+    @mock.patch.dict(os.environ, {_FLY_ENV: "1"})
+    def test_fused_scaled_matmul_reduce_scatter_flydsl(
+        self, layout: str, scale_mode: str, scatter_dim: int
+    ) -> None:
+        self._init_flydsl()
+        m, k, n, lay = _FLY_FP8_RS_SHAPES[layout][self.world_size]
+        aq, sa, B, sb = self._fly_fp8_inputs(m, k, n, lay, scale_mode)
+        if scatter_dim == 1:
+            aq = restride_A_for_fused_matmul_reduce_scatter(aq.view(2, m // 2, k), 1)
+            if sa.numel() > 1:
+                sa = sa.view(2, m // 2, 1)
+        out, ref = self._fly_rs_fp8(aq, B, sa, sb, scale_mode, scatter_dim)
+        self._fly_check_rs_fp8(out, ref)
+
+    @skip_if_lt_x_gpu(2)
+    @skip_if_no_flydsl
+    @mock.patch.dict(os.environ, {_FLY_ENV: "1"})
+    def test_fused_flydsl_fp8_graph_capture(self) -> None:
+        """fp8 states built eagerly, then both scaled ops in one CUDA graph, replayed with new inputs and scales."""
+        self._init_flydsl()
+        m, k, n, lay = _FLY_FP8_AG_SHAPES["k512_n768_col"]
+        ag_in = self._fly_fp8_inputs(m // self.world_size, k, n, lay, "row")
+        m, k, n, lay = _FLY_FP8_RS_SHAPES["col"][self.world_size]
+        rs_in = self._fly_fp8_inputs(m, k, n, lay, "row")
+        aq, sa, B, sb = ag_in
+        rq, ra, Br, rb = rs_in
+        self._fly_ag_fp8(aq, B, sa, sb, "row", 0)
+        self._fly_rs_fp8(rq, Br, ra, rb, "row", 0)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            kind, sw = self._fly_scaling("row")
+            ag, mm = torch.ops.symm_mem.fused_all_gather_scaled_matmul(
+                aq,
+                [B],
+                sa,
+                kind,
+                sw,
+                [sb],
+                kind,
+                sw,
+                0,
+                dist.group.WORLD.group_name,
+                [None],
+                [torch.bfloat16],
+                [False],
+            )
+            out = torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter(
+                rq,
+                Br,
+                ra,
+                kind,
+                sw,
+                rb,
+                kind,
+                sw,
+                "sum",
+                0,
+                0,
+                dist.group.WORLD.group_name,
+                [m, n],
+                out_dtype=torch.bfloat16,
+            )
+        for _ in range(3):
+            # New A and scales (same B) for both ops, written into the captured tensors.
+            for a_t, s_t, b_t in ((aq, sa, B), (rq, ra, Br)):
+                new_a, new_s, _, _ = self._fly_fp8_inputs(
+                    *a_t.shape, b_t.shape[1], "col", "row"
+                )
+                a_t.copy_(new_a)
+                s_t.copy_(new_s)
+            graph.replay()
+            torch.cuda.synchronize()
+            self._fly_check_ag_fp8(
+                (ag, mm), self._fly_ag_fp8(aq, B, sa, sb, "row", 0)[1]
+            )
+            self._fly_check_rs_fp8(out, self._fly_rs_fp8(rq, Br, ra, rb, "row", 0)[1])
+
+    @skip_if_lt_x_gpu(2)
+    @skip_if_no_flydsl
+    @mock.patch.dict(os.environ, {_FLY_ENV: "1"})
+    def test_fused_flydsl_fp8_fall_through(self) -> None:
+        """K below two fp8 tiles is not admitted and takes the next branch (kept small: the stock path's peer copies)."""
+        self._init_flydsl()
+        aq, sa, B, sb = self._fly_fp8_inputs(2048, 128, 256, "col", "row")
+        out, ref = self._fly_rs_fp8(aq, B, sa, sb, "row", 0, flydsl=False)
+        self._fly_check_rs_fp8(out, ref)
+
     @skip_if_lt_x_gpu(2)
     @skip_if_no_flydsl
     @mock.patch.dict(os.environ, {_FLY_ENV: "1"})
@@ -2864,7 +3113,7 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
                     ag, mm = self._fly_ag(A_shard, [B], 0, True)
                 self._fly_check_ag(A_shard, [B], 0, ag, mm, True)
                 self.assertEqual(picked, [tile])
-                # ("ag", K, N, TP, B column-major, rows per rank, group, device, tile)
+                # ("ag", K, N, TP, B column-major, rows per rank, group, device, tile, fp8)
                 key = (
                     "ag",
                     k,
@@ -2875,6 +3124,7 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
                     dist.group.WORLD.group_name,
                     A_shard.device.index,
                     tile,
+                    False,
                 )
                 st = _fused_flydsl._states[key]
                 self.assertEqual(st.prm.block_m, int(tile.split("x")[0]), tile)

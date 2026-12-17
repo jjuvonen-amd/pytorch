@@ -8,6 +8,12 @@ Both launch fused_hti_kernel: the half-tile-interleaved kernel of torch's vendor
 in torch/_inductor/kernel/vendored_templates/flydsl/kernels/gemm_gfx950.py) for bf16, with each op's tile order, waits
 and transfers added; rs_world, a compile-time constant, picks the op (0: the all-gather).
 
+fp8 (row- or tensor-wise scaled e4m3): the GEMM's MXFP8 path (param dtype GEMM_DTYPE_MXFP8) with every e8m0 block
+scale 1.0, so the scaled MFMA computes the unscaled fp8 product exactly in fp32; the epilogue then multiplies element
+(i, j) by scale_a[i] * scale_b[j] (fp32 vectors over A's rows and B's columns) before the bf16 cast. The all-gather
+gathers scale_a alongside A: a peer's staged half holds its rows' scales after its shard, and the first copy block of
+each peer copies a chunk's scales with the chunk, before the chunk's flag.
+
 A and C are addressed from each workgroup's own tile (_rebased): the stock kernel's descriptors at the tensors' bases
 take a 32-bit offset per lane, and C's is sized cosize * 2 truncated to 32 bits, so an A or C of 4 GiB or more would
 read wrapped rows, drop stores and overwrite the first rows. B keeps one descriptor: its K x N must stay below 4 GiB.
@@ -36,6 +42,7 @@ from torch._inductor.kernel.vendored_templates.flydsl.kernels.gemm_gfx950 import
     AsyncLoadOperand,
     BlockSwizzle,
     GEMM_DTYPE_BF16,
+    GEMM_DTYPE_MXFP8,
     GemmGfx950Param,
     GFX950_WAVE_SIZE,
     infer_has_k_tail,
@@ -44,10 +51,13 @@ from torch._inductor.kernel.vendored_templates.flydsl.kernels.gemm_gfx950 import
     make_gemm_gfx950_kernel_name,
     make_gemm_param_and_validate,
     make_gemm_tiled_mma,
+    mxfp_gemm,
 )
 
 
 _COPY_UNROLL = 4  # AG copy blocks: 16-byte loads in flight per thread
+_E8M0_ONE = 127  # the e8m0 block scale 2^0 fed to every scaled MFMA of the fp8 path
+CHUNK_ROWS = 256  # rows per flagged chunk of the gathered A (_fused_flydsl.CHUNK_ROWS)
 _REDUCE_UNROLL = 2  # RS reducers: 16-byte vectors per source per thread per item
 
 
@@ -180,6 +190,8 @@ def fused_hti_kernel(
     a: fx.Tensor,
     b: fx.Tensor,
     bias: fx.Tensor,
+    scale_a: fx.Tensor,
+    scale_b: fx.Tensor,
     m: fx.Int32,
     n: fx.Int32,
     k: fx.Int32,
@@ -190,8 +202,10 @@ def fused_hti_kernel(
     param: GemmGfx950Param,
     rs_world: fx.Constexpr[int],
 ):
-    """out = a @ b (bias unused) in the op's tile order. rs_world 0: the all-gather, comm = (arg_flags, arg_ep,
-    i32_mult, flag_stride, rank, world, nsub, arg_ptrs, arg_gat, kc, shard_b, ch_b); else the reduce-scatter at TP
+    """out = a @ b (bias unused; fp8: scaled by scale_a's rows and scale_b's columns) in the op's tile order. rs_world
+    0: the all-gather, comm = (arg_flags, arg_ep, i32_mult, flag_stride, rank, world, nsub, arg_ptrs, arg_gat, kc,
+    shard_b, ch_b, half_b, arg_gsa, sc_b): half_b is the stride of a staged half, and fp8's scales are staged at
+    shard_b into it and gathered to arg_gsa (sc_b bytes per rank); else the reduce-scatter at TP
     rs_world, comm = (arg_ptrs, arg_cnt_off, arg_ep, arg_out, rank, nred, nb, rpb, lm): nb steps (row groups x column
     slabs) of rpb tile columns per slab, and nred reducer blocks."""
     if const_expr(rs_world == 0):
@@ -208,9 +222,13 @@ def fused_hti_kernel(
             kc,
             shard_b,
             ch_b,
+            half_b,
+            arg_gsa,
+            sc_b,
         ) = comm
     else:
         arg_ptrs, arg_cnt_off, arg_ep, arg_out, rank, nred, nb, rpb, lm = comm
+    is_fp8 = param.in_dtype_id == GEMM_DTYPE_MXFP8
     operand_fragment_dtype = _operand_fragment_dtype(param)
     cshuffle_dtype = fx.BFloat16
     block_m = param.block_m
@@ -250,7 +268,7 @@ def fused_hti_kernel(
             ce = _flag_load(arg_ep)
             csrc = (
                 _load_i64(arg_ptrs + fx.Int64(cp) * fx.Int64(8))
-                + fx.Int64(ce & 1) * shard_b
+                + fx.Int64(ce & 1) * half_b
             )
             cdst = arg_gat + fx.Int64(cp) * shard_b
             llvm.FenceOp(llvm.AtomicOrdering.acquire, syncscope="")
@@ -271,6 +289,16 @@ def fused_hti_kernel(
                     for cu in range_constexpr(_COPY_UNROLL):
                         _store16(cdst + cbase + coff + fx.Int64(cu * vec_bytes), cv[cu])
                     coff = coff + fx.Int64(cs) * fx.Int64(stripe)
+                if const_expr(is_fp8):
+                    # The chunk's row scales (CHUNK_ROWS fp32, 16 bytes per thread) ride with it; the flag covers both.
+                    if (ci == 0) & (tid < CHUNK_ROWS * 4 // 16):
+                        soff = fx.Int64(cj) * fx.Int64(CHUNK_ROWS * 4) + fx.Int64(
+                            tid
+                        ) * fx.Int64(16)
+                        _store16(
+                            arg_gsa + fx.Int64(cp) * sc_b + soff,
+                            _load_v4(csrc + shard_b + soff),
+                        )
                 llvm.FenceOp(llvm.AtomicOrdering.release, syncscope="workgroup")
                 # vmcnt(0): every wave's stores of the stripe are done before thread 0 releases the chunk.
                 __barrier(0)
@@ -500,6 +528,10 @@ def fused_hti_kernel(
     out_tile = fx.rocdl.make_buffer_tensor(
         _rebased(out, block_m_offset, block_n_offset), max_size=True
     )
+    if const_expr(is_fp8):
+        scale_a_buf = fx.rocdl.make_buffer_tensor(scale_a, max_size=True)
+        scale_b_buf = fx.rocdl.make_buffer_tensor(scale_b, max_size=True)
+        unit_scales = [fx.Int32(_E8M0_ONE)] * 16
 
     ab_load_context = make_gemm_ab_load_context(
         operand_fragment_dtype, tiled_mma, tid, k, param
@@ -619,14 +651,31 @@ def fused_hti_kernel(
         rocdl.sched_barrier(0)
 
         def mma_k_chunk(block_k_iter):
-            fx.gemm(
-                tiled_mma,
-                frag_C,
-                frag_A[None, None, block_k_iter],
-                frag_B[None, None, block_k_iter],
-                frag_C,
-                traversal_order=fx.GemmTraversalOrder.KNM,
-            )
+            if const_expr(is_fp8):
+                mxfp_gemm(
+                    frag_C,
+                    frag_A[None, None, block_k_iter],
+                    frag_B[None, None, block_k_iter],
+                    unit_scales,
+                    unit_scales,
+                    tid,
+                    0,
+                    0,
+                    block_k_iter * param.mma_k,
+                    half_block_m,
+                    half_block_n,
+                    param,
+                    scales_are_fragments=True,
+                )
+            else:
+                fx.gemm(
+                    tiled_mma,
+                    frag_C,
+                    frag_A[None, None, block_k_iter],
+                    frag_B[None, None, block_k_iter],
+                    frag_C,
+                    traversal_order=fx.GemmTraversalOrder.KNM,
+                )
 
         for block_k_iter in range_constexpr(block_k // param.mma_k):
             if const_expr(has_k_tail):
@@ -719,7 +768,22 @@ def fused_hti_kernel(
 
         frag_C_out = fx.make_fragment_like(frag_C, cshuffle_dtype)
         for i in range_constexpr(fx.size(frag_C.shape).unpack()):
-            frag_C_out[i] = frag_C[i].to(cshuffle_dtype)
+            if const_expr(is_fp8):
+                row = (
+                    bid_m * block_m
+                    + m_part * half_block_m
+                    + fx.get_scalar(thr_mma_cRow[i])
+                )
+                col = (
+                    bid_n * block_n
+                    + n_part * half_block_n
+                    + fx.get_scalar(thr_mma_cCol[i])
+                )
+                sa = scale_a_buf[(row < m).select(row, 0)].to(fx.Float32)
+                sb = scale_b_buf[(col < n).select(col, 0)].to(fx.Float32)
+                frag_C_out[i] = (frag_C[i] * sa * sb).to(cshuffle_dtype)
+            else:
+                frag_C_out[i] = frag_C[i].to(cshuffle_dtype)
 
         fx.gpu.barrier()
         for i in range_constexpr(fx.size(frag_C_out.shape).unpack()):
@@ -857,7 +921,7 @@ def fused_hti_kernel(
             )
 
 
-def _launch(out, a, b, comm, param, stream, rs_world, name):
+def _launch(out, a, b, scale_a, scale_b, comm, param, stream, rs_world, name):
     m = fx.Int32(fx.get_scalar(a.shape[0]))
     n = fx.Int32(fx.get_scalar(b.shape[1]))
     k = fx.Int32(fx.get_scalar(a.shape[1]))
@@ -884,6 +948,8 @@ def _launch(out, a, b, comm, param, stream, rs_world, name):
         a,
         b,
         out,
+        scale_a,
+        scale_b,
         m,
         n,
         k,
@@ -905,6 +971,8 @@ def agmm_gfx950(
     out: fx.Tensor,
     a: fx.Tensor,
     b: fx.Tensor,
+    scale_a: fx.Tensor,
+    scale_b: fx.Tensor,
     arg_flags: fx.Int64,
     arg_ep: fx.Int64,
     i32_mult: fx.Int32,
@@ -917,11 +985,15 @@ def agmm_gfx950(
     kc: fx.Int32,
     shard_b: fx.Int64,
     ch_b: fx.Int64,
+    half_b: fx.Int64,
+    arg_gsa: fx.Int64,
+    sc_b: fx.Int64,
     param: GemmGfx950Param,
     stream: fx.Stream = fx.Stream(None),
 ):
     """out[M, N] = a[M, K] @ b[K, N], tiles in all-gather order, peer tiles waiting on their sub-chunk flag; the first
-    kc blocks (rounded up to a multiple of 8) only copy the peers' shards into a (arg_gat)."""
+    kc blocks (rounded up to a multiple of 8) only copy the peers' shards into a (arg_gat), and for fp8 their row
+    scales into scale_a (arg_gsa). bf16 ignores scale_a / scale_b."""
     comm = (
         arg_flags,
         arg_ep,
@@ -935,8 +1007,11 @@ def agmm_gfx950(
         kc,
         shard_b,
         ch_b,
+        half_b,
+        arg_gsa,
+        sc_b,
     )
-    _launch(out, a, b, comm, param, stream, 0, "agmm_")
+    _launch(out, a, b, scale_a, scale_b, comm, param, stream, 0, "agmm_")
 
 
 @flyc.jit
@@ -944,6 +1019,8 @@ def rsmm_gfx950(
     stage: fx.Tensor,
     a: fx.Tensor,
     b: fx.Tensor,
+    scale_a: fx.Tensor,
+    scale_b: fx.Tensor,
     arg_ptrs: fx.Int64,
     arg_cnt_off: fx.Int64,
     arg_ep: fx.Int64,
@@ -960,7 +1037,9 @@ def rsmm_gfx950(
     """stage[M, N] = a[M, K] @ b[K, N] in reduce-scatter order; the first nred blocks (rounded up to a multiple of 8)
     only sum this rank's chunk of every source's stage into arg_out [lm, N]."""
     comm = (arg_ptrs, arg_cnt_off, arg_ep, arg_out, rank, nred, nb, rpb, lm)
-    _launch(stage, a, b, comm, param, stream, world, f"rsmm_w{world}_")
+    _launch(
+        stage, a, b, scale_a, scale_b, comm, param, stream, world, f"rsmm_w{world}_"
+    )
 
 
 # fused_hti_kernel's tile config. The half-tile-interleaved kernel needs block_n = 64 * n_waves and a block_m that is a
@@ -981,20 +1060,26 @@ def arg(t):
     return flyc.from_torch_tensor(t).mark_layout_dynamic()
 
 
-def gemm_param(m, n, k, b_t, group_m=CFG["group_m"], tile_m=CFG["tile_m"]):
+# fp8 tiles are 128 elements deep: K rows of 128 bytes, as bf16's 64, and one 16x16x128 scaled MFMA per K tile.
+FP8_TILE_K = 128
+
+
+def gemm_param(m, n, k, b_t, group_m=CFG["group_m"], tile_m=CFG["tile_m"], fp8=False):
+    tile_k = FP8_TILE_K if fp8 else CFG["tile_k"]
     prm = make_gemm_param_and_validate(
         m,
         n,
         k,
         {
-            "dtype_id": GEMM_DTYPE_BF16,
             **CFG,
+            "dtype_id": GEMM_DTYPE_MXFP8 if fp8 else GEMM_DTYPE_BF16,
+            "tile_k": tile_k,
             "tile_m": tile_m,
             "group_m": group_m,
             "a_is_transposed": False,
             "b_is_transposed": b_t,
             "has_bias": False,
-            "has_k_tail": infer_has_k_tail(k, CFG["tile_k"], CFG["stages"], True),
+            "has_k_tail": infer_has_k_tail(k, tile_k, CFG["stages"], True),
         },
     )
     if prm is None:
@@ -1008,13 +1093,14 @@ def _bump(ep):
 
 
 @triton.jit
-def _stage3(src, mine, own, ep, n, BUFS: tl.constexpr, BLOCK: tl.constexpr):
+def _stage3(src, mine, own, ep, n, half, BUFS: tl.constexpr, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     v = tl.load(src + offs, mask=mask)
     # The epoch of this call is ep + 1: _bump runs after the barrier. BUFS is a power of two; & keeps the half in range
     # once the int32 epoch wraps (% would go negative), and the kernel's copy blocks pick their source half alike.
-    tl.store(mine + ((tl.load(ep) + 1) & (BUFS - 1)) * n + offs, v, mask=mask)
+    # Halves are `half` int32 apart (n, or n plus fp8's row scales staged after the shard).
+    tl.store(mine + ((tl.load(ep) + 1) & (BUFS - 1)) * half + offs, v, mask=mask)
     tl.store(own + offs, v, mask=mask)
 
 

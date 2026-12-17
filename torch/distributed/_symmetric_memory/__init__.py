@@ -1518,6 +1518,28 @@ def _fused_all_gather_scaled_matmul(
             use_fast_accum,
         )
 
+    if _flydsl_async_tp_enabled():
+        from torch.distributed._symmetric_memory import _fused_flydsl
+
+        if _fused_flydsl.ag_scaled_supported(
+            A_shard,
+            Bs,
+            A_scale,
+            scaling_type_a,
+            swizzle_type_a,
+            B_scales,
+            scaling_type_b,
+            swizzle_type_b,
+            gather_dim,
+            group_name,
+            biases,
+            out_dtypes,
+        ):
+            with torch.profiler.record_function("fused_all_gather_scaled_matmul"):
+                return _fused_flydsl.all_gather_scaled_matmul(
+                    A_shard, Bs, A_scale, B_scales, gather_dim, group_name
+                )
+
     with torch.profiler.record_function("fused_all_gather_scaled_matmul"):
         A, res = _fused_all_gather_matmul_impl(
             _scaled_mm_v2_out,
@@ -1765,6 +1787,34 @@ def _fused_scaled_matmul_reduce_scatter(
             out_dtype,
             use_fast_accum,
         )
+    if _flydsl_async_tp_enabled():
+        from torch.distributed._symmetric_memory import _fused_flydsl
+
+        if (
+            orig_scatter_dim == scatter_dim_after_maybe_reshape
+            and _fused_flydsl.rs_scaled_supported(
+                A,
+                B,
+                A_scale,
+                scaling_type_a,
+                swizzle_type_a,
+                B_scale,
+                scaling_type_b,
+                swizzle_type_b,
+                reduce_op,
+                orig_scatter_dim,
+                group_name,
+                bias,
+                out_dtype,
+            )
+        ):
+            out_shape = list(output_shape)
+            out_shape[orig_scatter_dim] //= c10d._get_group_size_by_name(group_name)
+            with torch.profiler.record_function("fused_scaled_matmul_reduce_scatter"):
+                return _fused_flydsl.matmul_reduce_scatter_scaled(
+                    A, B, A_scale, B_scale, reduce_op, orig_scatter_dim, group_name
+                ).view(out_shape)
+
     with torch.profiler.record_function("fused_scaled_matmul_reduce_scatter"):
         return _fused_scaled_matmul_reduce_scatter_impl(
             mm_out_op=_scaled_mm_v2_out,

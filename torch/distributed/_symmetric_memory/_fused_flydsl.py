@@ -41,6 +41,12 @@ state. Its first call compiles and runs the kernel once with no reducers and eve
 the rest is as for the all-gather: the ranks agree again once the state is built, a step counter still short after
 wait_ms() fails the launch, and the barrier is bounded by the group's store timeout (barrier_ms()).
 
+fp8 (fused_all_gather_scaled_matmul / fused_scaled_matmul_reduce_scatter, admitted by ag_scaled_supported() /
+rs_scaled_supported()): float8_e4m3fn A and B with row-wise or tensor-wise scales (no swizzle, no bias, bf16 output).
+The same kernels on fp8 operands (see _fused_flydsl_kernels.py), with A's scales as one fp32 per row of A and B's as
+one per column; a tensor-wise scale is broadcast to that vector. The all-gather gathers A's row scales with A (a rank's
+tensor-wise scale may differ from its peers'), so states are per dtype; tiles are 128 deep, K % 128 as for bf16.
+
 Tiles: both kernels run the 256x256 tile, except a narrow all-gather at small M (see TILE_ENV and _ag_tile), which runs
 128x256: a different state (the tile is in its key) with the same kernel body and the same per-element accumulation over
 K; the tile order is recomputed for the tile grid.
@@ -153,12 +159,17 @@ def _b_transposed(B):
     return None
 
 
-def _operands_ok(a, B):
-    """bf16, 2D, on one device, K matching, N > 0 (a is _flat's view, so 2D and contiguous). Pointers are not read:
+FP8 = torch.float8_e4m3fn
+# fp8 tiles are 128 deep and the half-tile-interleaved kernel takes K tiles in pairs.
+FP8_MIN_K = 256
+
+
+def _operands_ok(a, B, dtype=torch.bfloat16):
+    """dtype, 2D, on one device, K matching, N > 0 (a is _flat's view, so 2D and contiguous). Pointers are not read:
     they can differ between ranks (the ops align their operands instead, see _aligned())."""
     return (
-        a.dtype == torch.bfloat16
-        and B.dtype == torch.bfloat16
+        a.dtype == dtype
+        and B.dtype == dtype
         and B.device == a.device
         and B.dim() == 2
         and B.shape[0] == a.shape[1]
@@ -166,10 +177,10 @@ def _operands_ok(a, B):
     )
 
 
-def _fits(rows, cols):
+def _fits(rows, cols, esize=2):
     from torch._native import flydsl_utils as fu
 
-    return fu._fits_int32_buffer_span(rows, cols, 2)
+    return fu._fits_int32_buffer_span(rows, cols, esize)
 
 
 def _aligned(t):
@@ -177,7 +188,7 @@ def _aligned(t):
     return t if t.data_ptr() % 16 == 0 else t.clone(memory_format=torch.preserve_format)
 
 
-def _ag_fits(lm, k, n, world):
+def _ag_fits(lm, k, n, world, esize=2):
     """Whether the kernel takes a [lm, K] shard per rank times a [K, N] B."""
     # Tile rows: the XCD-interleaved order needs whole groups of 32 and tiles in 8s.
     tm = lm * world // 256
@@ -185,7 +196,7 @@ def _ag_fits(lm, k, n, world):
         return False
     # The gathered A and the output are addressed per tile; B's buffer offsets (one descriptor over K x N) and
     # _stage3's int32 offsets into the shard are still 32-bit.
-    return _fits(k, n) and _fits(lm, k)
+    return _fits(k, n, esize) and _fits(lm, k, esize)
 
 
 def _ag_tile(lm, n, world):
@@ -203,14 +214,14 @@ def _ag_tile(lm, n, world):
     return want
 
 
-def _ag_meta(A_shard, Bs, gather_dim, world):
+def _ag_meta(A_shard, Bs, gather_dim, world, dtype=torch.bfloat16):
     """(K, N, B transposed, i) of the kernel's GEMM if it takes this call, else None. With several Bs (the
     micro-pipeline pass sends q / k / v and w1 / w3 together) the kernel multiplies the widest one it admits, Bs[i],
     and torch.mm the gathered A by the others. Reads only metadata."""
     a = _flat(A_shard, gather_dim)
     if a is None or not Bs or world not in WORLDS:
         return None
-    if not all(_operands_ok(a, B) for B in Bs):
+    if not all(_operands_ok(a, B, dtype) for B in Bs):
         return None
     # AG_MAX_N was measured against the stock op, which hides its copy behind every matmul of the call, so it bounds the
     # call's total N (2026-11-17, TP 2 gate-up 14336 x 2 at M 16384: stock 4796 us, FlyDSL on one B + torch.mm 5815 us).
@@ -220,7 +231,7 @@ def _ag_meta(A_shard, Bs, gather_dim, world):
     ok = [
         i
         for i, B in enumerate(Bs)
-        if lays[i] is not None and _ag_fits(lm, k, B.shape[1], world)
+        if lays[i] is not None and _ag_fits(lm, k, B.shape[1], world, dtype.itemsize)
     ]
     if not ok:
         return None
@@ -250,11 +261,16 @@ def _rs_config(k, n, world):
     )
 
 
-def _rs_meta(A, B, reduce_op, scatter_dim, world):
+def _rs_meta(A, B, reduce_op, scatter_dim, world, dtype=torch.bfloat16):
     """(K, N, B transposed) if the fused matmul + reduce-scatter kernel takes this call, else None. Reads only
     metadata."""
     a = _flat(A, scatter_dim)
-    if a is None or reduce_op != "sum" or world not in WORLDS or not _operands_ok(a, B):
+    if (
+        a is None
+        or reduce_op != "sum"
+        or world not in WORLDS
+        or not _operands_ok(a, B, dtype)
+    ):
         return None
     b_t = _b_transposed(B)
     (m, k), n = a.shape, B.shape[1]
@@ -269,7 +285,7 @@ def _rs_meta(A, B, reduce_op, scatter_dim, world):
     # A and the staging are addressed per tile. B's buffer offsets (one descriptor over K x N) are 32-bit, and so is the
     # reducers' element offset into a chunk (rs_boff, M / TP x N elements) at every TP; at TP 8 a chunk is also read
     # through one buffer descriptor, 4 GiB at most.
-    if not (_fits(k, n) and _fits(m // world, n)):
+    if not (_fits(k, n, dtype.itemsize) and _fits(m // world, n)):
         return None
     # TP 8: N % 1024, the shapes the kernel is validated on; others stay on the stock path.
     if world == 8 and world * g % 32:
@@ -289,6 +305,111 @@ def rs_supported(
         return False
     world = c10d._resolve_process_group(group_name).size()
     return _rs_meta(A, B, reduce_op, scatter_dim, world) is not None
+
+
+def _scaling_ok(scaling_a, swizzle_a, scaling_b, swizzle_b, biases, out_dtypes) -> bool:
+    """Row-wise or tensor-wise on both operands (any mix), no swizzle, no bias, bf16 output."""
+    from torch.nn.functional import ScalingType, SwizzleType
+
+    kinds = (ScalingType.RowWise.value, ScalingType.TensorWise.value)
+    return (
+        scaling_a in kinds
+        and scaling_b in kinds
+        and swizzle_a == swizzle_b == SwizzleType.NO_SWIZZLE.value
+        and all(b is None for b in biases)
+        and all(dt == torch.bfloat16 for dt in out_dtypes)
+    )
+
+
+def _row_scales(scale, t, dim, rows, world, rank):
+    """`scale` of t (flattened with `dim` first, as _flat) as fp32 [rows] for this rank's rows, or None. Accepts a
+    tensor-wise scale (one element), a row-wise one over t's rows, and (all-gather: world > 1) a row-wise one over the
+    gathered rows; returns None for anything else."""
+    if scale.dtype != torch.float32 or scale.device != t.device:
+        return None
+    if scale.numel() == 1:
+        return scale.reshape(1).expand(rows).contiguous()
+    if scale.shape[-1] != 1:
+        return None
+    if scale.numel() == rows and scale.dim() == t.dim():
+        return scale.movedim(dim, 0).reshape(-1).contiguous()
+    if world > 1 and scale.numel() == rows * world and scale.dim() == t.dim():
+        return scale.movedim(dim, 0).reshape(world, -1)[rank].contiguous()
+    return None
+
+
+def _col_scales(scale, n, device):
+    """B's scale as fp32 [n] (tensor-wise: one element; row-wise: n elements along one dim, e.g. [1, n]), or None."""
+    if scale.dtype != torch.float32 or scale.device != device:
+        return None
+    if scale.numel() == 1:
+        return scale.reshape(1).expand(n).contiguous()
+    if scale.numel() == n and max(scale.shape) == n:
+        return scale.reshape(n).contiguous()
+    return None
+
+
+def ag_scaled_supported(
+    A_shard,
+    Bs,
+    A_scale,
+    scaling_a,
+    swizzle_a,
+    B_scales,
+    scaling_b,
+    swizzle_b,
+    gather_dim,
+    group_name,
+    biases,
+    out_dtypes,
+) -> bool:
+    """Whether all_gather_scaled_matmul takes this call (fp8, see the module doc)."""
+    if A_shard.device.type != "cuda" or not _available(A_shard.device.index):
+        return False
+    if not _scaling_ok(scaling_a, swizzle_a, scaling_b, swizzle_b, biases, out_dtypes):
+        return False
+    group = c10d._resolve_process_group(group_name)
+    meta = _ag_meta(A_shard, Bs, gather_dim, group.size(), FP8)
+    # One B: the kernel's (several Bs would each need their own scaled torch.mm of the gathered A).
+    if meta is None or len(Bs) != 1 or meta[0] < FP8_MIN_K:
+        return False
+    rows = A_shard.numel() // A_shard.shape[-1]
+    return (
+        _row_scales(A_scale, A_shard, gather_dim, rows, group.size(), group.rank())
+        is not None
+        and _col_scales(B_scales[0], Bs[0].shape[1], A_shard.device) is not None
+    )
+
+
+def rs_scaled_supported(
+    A,
+    B,
+    A_scale,
+    scaling_a,
+    swizzle_a,
+    B_scale,
+    scaling_b,
+    swizzle_b,
+    reduce_op,
+    scatter_dim,
+    group_name,
+    bias,
+    out_dtype,
+) -> bool:
+    """Whether matmul_reduce_scatter_scaled takes this call (fp8, see the module doc)."""
+    if A.device.type != "cuda" or not _available(A.device.index):
+        return False
+    if not _scaling_ok(scaling_a, swizzle_a, scaling_b, swizzle_b, [bias], [out_dtype]):
+        return False
+    world = c10d._resolve_process_group(group_name).size()
+    meta = _rs_meta(A, B, reduce_op, scatter_dim, world, FP8)
+    if meta is None or meta[0] < FP8_MIN_K:
+        return False
+    rows = A.numel() // A.shape[-1]
+    return (
+        _row_scales(A_scale, A, scatter_dim, rows, 1, 0) is not None
+        and _col_scales(B_scale, B.shape[1], A.device) is not None
+    )
 
 
 def wait_ms() -> int:
@@ -384,26 +505,29 @@ def _group_m(tpr):
 
 
 class _AGState:
-    def __init__(self, m, k, n, b_t, kc, group, b, tile):
+    def __init__(self, m, k, n, b_t, kc, group, b, tile, fp8=False):
         import flydsl.compiler as flyc
 
         import torch.distributed._symmetric_memory as symm_mem
         from torch.distributed._symmetric_memory import _fused_flydsl_kernels as K
 
         rank, world = group.rank(), group.size()
-        self.K, self.m, self.k, self.n, self.kc = K, m, k, n, kc
+        self.K, self.m, self.k, self.n, self.kc, self.fp8 = K, m, k, n, kc, fp8
+        self.dtype = FP8 if fp8 else torch.bfloat16
+        es = self.dtype.itemsize
         bm = int(tile.split("x")[0])
         self.rank, self.world, self.group = rank, world, group
         self.ms, self.bar_ms = wait_ms(), barrier_ms(group)
-        lm = m // world
-        self.shard, self.nch = lm * k // 2, lm // CHUNK_ROWS
-        self.shard_b, self.ch_b = lm * k * 2, CHUNK_ROWS * k * 2
-        what = (
-            f"fused_all_gather_matmul M {m} K {k} N {n} B transposed {b_t} tile {tile}"
-        )
+        self.lm = lm = m // world
+        self.shard, self.nch = lm * k * es // 4, lm // CHUNK_ROWS
+        self.shard_b, self.ch_b = lm * k * es, CHUNK_ROWS * k * es
+        # A staged half: the shard, then (fp8) its rows' fp32 scales.
+        self.sc_b = lm * 4 if fp8 else 0
+        self.half_b = self.shard_b + self.sc_b
+        what = f"fused_all_gather_matmul M {m} K {k} N {n} B transposed {b_t} tile {tile} dtype {self.dtype}"
         check_group_agrees("fused_all_gather_matmul", group, what)
         self.buf = symm_mem.empty(
-            2 * self.shard, dtype=torch.int32, device=torch.device("cuda")
+            2 * self.half_b // 4, dtype=torch.int32, device=torch.device("cuda")
         )
         self.hdl = _rendezvous(self.buf, group.group_name)
         self.flags = torch.zeros(
@@ -412,18 +536,24 @@ class _AGState:
         self.ep = _control_block(self.ms)
         self.sink = torch.zeros(1, dtype=torch.int32, device="cuda")
         self.mult = kc // (world - 1)
-        self.prm = K.gemm_param(m, n, k, b_t, _group_m(lm // bm), bm)
+        self.prm = K.gemm_param(m, n, k, b_t, _group_m(lm // bm), bm, fp8)
         self.stream = None
+        # bf16 passes a placeholder for the unused scale vectors.
+        self.no_scale = torch.ones(1, dtype=torch.float32, device="cuda")
         # Compiling also runs the kernel once: with kc 0 (no copy blocks) on flags far past any target.
         never = torch.full_like(self.flags, 1 << 30)
-        a0 = torch.empty(m, k, dtype=torch.bfloat16, device="cuda")
+        a0 = torch.zeros(m, k, dtype=torch.bfloat16, device="cuda").to(self.dtype)
         c = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
+        sa0 = torch.ones(m if fp8 else 1, dtype=torch.float32, device="cuda")
+        sb0 = torch.ones(n if fp8 else 1, dtype=torch.float32, device="cuda")
         s = torch.cuda.current_stream().cuda_stream
         self.gemm = flyc.compile(
             K.agmm_gfx950,
             K.arg(c),
             K.arg(a0),
             K.arg(b),
+            K.arg(sa0),
+            K.arg(sb0),
             never.data_ptr(),
             self.ep.data_ptr(),
             self.mult,
@@ -436,29 +566,49 @@ class _AGState:
             0,
             self.shard_b,
             self.ch_b,
+            self.half_b,
+            sa0.data_ptr(),
+            self.sc_b,
             self.prm,
             s,
         )
         torch.cuda.synchronize()
         check_group_agrees("fused_all_gather_matmul", group, what + " built")
 
-    def __call__(self, a_shard, b):
+    def __call__(self, a_shard, b, a_scale=None, b_scale=None):
+        """a_scale: fp32 [rows per rank] for this rank's rows, b_scale: fp32 [N] (fp8 only). Returns the gathered A,
+        A @ b and (fp8) the gathered row scales."""
         # _bump advances the epoch for good (every wait target is a multiple of it) and runs after the barrier, right
         # before the launch, so only the launch itself can raise after it; a raise before it leaves the epoch as it was.
         K = self.K
-        gat = torch.empty(self.m, self.k, dtype=torch.bfloat16, device="cuda")
+        gat = torch.empty(self.m, self.k, dtype=self.dtype, device="cuda")
         c = torch.empty(self.m, self.n, dtype=torch.bfloat16, device="cuda")
         src = a_shard.view(torch.int32)
         own = gat.view(torch.int32).view(-1)[self.rank * self.shard :]
+        half = self.half_b // 4
         K._stage3[(-(-self.shard // STAGE_BLOCK),)](
             src,
             self.buf,
             own,
             self.ep,
             self.shard,
+            half,
             BUFS=2,
             BLOCK=STAGE_BLOCK,
         )
+        gsa = self.no_scale
+        if self.fp8:
+            gsa = torch.empty(self.m, dtype=torch.float32, device="cuda")
+            K._stage3[(-(-self.lm // STAGE_BLOCK),)](
+                a_scale.view(torch.int32),
+                self.buf[self.shard_b // 4 :],
+                gsa.view(torch.int32)[self.rank * self.lm :],
+                self.ep,
+                self.lm,
+                half,
+                BUFS=2,
+                BLOCK=STAGE_BLOCK,
+            )
         K._flush[(FLUSH_PROGRAMS,)](self.sink, num_warps=1)
         self.hdl.barrier(channel=0, timeout_ms=self.bar_ms)
         K._bump[(1,)](self.ep, num_warps=1)
@@ -466,6 +616,8 @@ class _AGState:
             c,
             gat,
             b,
+            gsa,
+            b_scale if self.fp8 else self.no_scale,
             self.flags.data_ptr(),
             self.ep.data_ptr(),
             self.mult,
@@ -478,17 +630,22 @@ class _AGState:
             self.kc,
             self.shard_b,
             self.ch_b,
+            self.half_b,
+            gsa.data_ptr(),
+            self.sc_b,
             self.prm,
             torch.cuda.current_stream().cuda_stream,
         )
         return gat, c
 
 
-def _ag_2d(a, b, k, n, b_t, group):
-    """The gathered A [M, K] and A @ b [M, N] for a contiguous, aligned 2D shard a."""
+def _ag_2d(a, b, k, n, b_t, group, a_scale=None, b_scale=None):
+    """The gathered A [M, K] and A @ b [M, N] for a contiguous, aligned 2D shard a (fp8: scaled by a_scale, this
+    rank's fp32 row scales, and b_scale, fp32 [N])."""
     world, lm = group.size(), a.shape[0]
+    fp8 = a.dtype == FP8
     tile = _ag_tile(lm, n, world)
-    skey = ("ag", k, n, world, b_t, lm, group.group_name, a.device.index, tile)
+    skey = ("ag", k, n, world, b_t, lm, group.group_name, a.device.index, tile, fp8)
     with torch.cuda.device(a.device):
         st = _states.get(skey)
         # A group destroyed and re-created under the same name: the state's handles belong to the old one.
@@ -499,9 +656,11 @@ def _ag_2d(a, b, k, n, b_t, group):
                     "under CUDA graph capture; it compiles and rendezvouses, so make one eager call first"
                 )
             kc = KC.get((k, n, world), KC_DEFAULT[world])
-            st = _states[skey] = _AGState(lm * world, k, n, b_t, kc, group, b, tile)
+            st = _states[skey] = _AGState(
+                lm * world, k, n, b_t, kc, group, b, tile, fp8
+            )
         _order_streams(st)
-        gat, c = st(a, b)
+        gat, c = st(a, b, a_scale, b_scale)
     return gat, c
 
 
@@ -528,15 +687,33 @@ def all_gather_matmul(
     return (unflatten(gat) if return_A else None), [unflatten(o) for o in outs]
 
 
+def all_gather_scaled_matmul(A_shard, Bs, A_scale, B_scales, gather_dim, group_name):
+    """symm_mem::fused_all_gather_scaled_matmul for a call ag_scaled_supported() admits: the gathered A and [A @ B]."""
+    group = c10d._resolve_process_group(group_name)
+    k, n, b_t, _ = _ag_meta(A_shard, Bs, gather_dim, group.size(), FP8)
+    lead = [group.size(), *A_shard.movedim(gather_dim, 0).shape[:-1]]
+
+    def unflatten(t):
+        return t.view(*lead, -1).flatten(0, 1).movedim(0, gather_dim)
+
+    a = _aligned(_flat(A_shard, gather_dim))
+    sa = _row_scales(
+        A_scale, A_shard, gather_dim, a.shape[0], group.size(), group.rank()
+    )
+    sb = _col_scales(B_scales[0], n, A_shard.device)
+    gat, c = _ag_2d(a, _aligned(Bs[0]), k, n, b_t, group, sa, sb)
+    return unflatten(gat), [unflatten(c)]
+
+
 class _RSState:
-    def __init__(self, m, k, n, b_t, r, grid, group, a0, b):
+    def __init__(self, m, k, n, b_t, r, grid, group, a0, b, fp8=False):
         import flydsl.compiler as flyc
 
         import torch.distributed._symmetric_memory as symm_mem
         from torch.distributed._symmetric_memory import _fused_flydsl_kernels as K
 
         rank, world = group.rank(), group.size()
-        self.K, self.m, self.k, self.n, self.r = K, m, k, n, r
+        self.K, self.m, self.k, self.n, self.r, self.fp8 = K, m, k, n, r, fp8
         self.rank, self.world, self.group = rank, world, group
         self.ms, self.bar_ms = wait_ms(), barrier_ms(group)
         self.lm = m // world
@@ -560,7 +737,7 @@ class _RSState:
         ]
         # nb = G * C steps (step t = g * C + c), rpb = tile columns per column slab.
         self.nb, self.rpb = fit[0][0] * fit[0][1], npn // fit[0][1]
-        what = f"fused_matmul_reduce_scatter M {m} K {k} N {n} B transposed {b_t}"
+        what = f"fused_matmul_reduce_scatter M {m} K {k} N {n} B transposed {b_t} fp8 {fp8}"
         check_group_agrees("fused_matmul_reduce_scatter", group, what)
         self.buf = symm_mem.empty(
             m * n + self.nb * 32 * 2,
@@ -573,8 +750,12 @@ class _RSState:
         self.cnt.zero_()  # peers add only after this call's barrier, which this rank reaches after the zeroing
         self.cnt_off = m * n * 2
         self.ep = _control_block(self.ms)
-        self.prm = K.gemm_param(m, n, k, b_t)
+        self.prm = K.gemm_param(m, n, k, b_t, fp8=fp8)
         self.stream = None
+        # bf16 passes a placeholder for the unused scale vectors.
+        self.no_scale = torch.ones(1, dtype=torch.float32, device="cuda")
+        sa0 = torch.ones(m if fp8 else 1, dtype=torch.float32, device="cuda")
+        sb0 = torch.ones(n if fp8 else 1, dtype=torch.float32, device="cuda")
         # Compiling also runs the kernel once with no reducers and every peer entry on this rank's own staging, counter
         # offset 0: counter adds land on staging words every call rewrites.
         table = torch.full(
@@ -586,6 +767,8 @@ class _RSState:
             K.arg(self.stage),
             K.arg(a0),
             K.arg(b),
+            K.arg(sa0),
+            K.arg(sb0),
             table.data_ptr(),
             0,
             self.ep.data_ptr(),
@@ -602,7 +785,7 @@ class _RSState:
         torch.cuda.synchronize()
         check_group_agrees("fused_matmul_reduce_scatter", group, what + " built")
 
-    def __call__(self, a, b):
+    def __call__(self, a, b, a_scale=None, b_scale=None):
         # _bump advances the epoch for good (every wait target is a multiple of it) and runs after the barrier, right
         # before the launch, so only the launch itself can raise after it; a raise before it leaves the epoch as it was.
         out = torch.empty(self.lm, self.n, dtype=torch.bfloat16, device="cuda")
@@ -612,6 +795,8 @@ class _RSState:
             self.stage,
             a,
             b,
+            a_scale if self.fp8 else self.no_scale,
+            b_scale if self.fp8 else self.no_scale,
             self.hdl.buffer_ptrs_dev,
             self.cnt_off,
             self.ep.data_ptr(),
@@ -628,11 +813,13 @@ class _RSState:
         return out
 
 
-def _rs_2d(a, b, k, n, b_t, group):
-    """This rank's chunk [M / TP, N] of the sum over ranks of a @ b, for a contiguous, aligned 2D a."""
+def _rs_2d(a, b, k, n, b_t, group, a_scale=None, b_scale=None):
+    """This rank's chunk [M / TP, N] of the sum over ranks of a @ b, for a contiguous, aligned 2D a (fp8: scaled by
+    a_scale, fp32 [M], and b_scale, fp32 [N])."""
     world, m = group.size(), a.shape[0]
+    fp8 = a.dtype == FP8
     g, c, r = _rs_config(k, n, world)
-    skey = ("rs", k, n, world, b_t, m // world, group.group_name, a.device.index)
+    skey = ("rs", k, n, world, b_t, m // world, group.group_name, a.device.index, fp8)
     with torch.cuda.device(a.device):
         st = _states.get(skey)
         # A group destroyed and re-created under the same name: the state's handles belong to the old one.
@@ -643,10 +830,10 @@ def _rs_2d(a, b, k, n, b_t, group):
                     f"{m // world}) is under CUDA graph capture; it compiles and rendezvouses, so make one eager "
                     "call first"
                 )
-            st = _RSState(m, k, n, b_t, r, (g, c), group, a, b)
+            st = _RSState(m, k, n, b_t, r, (g, c), group, a, b, fp8)
             _states[skey] = st
         _order_streams(st)
-        out = st(a, b)
+        out = st(a, b, a_scale, b_scale)
     return out
 
 
@@ -665,4 +852,19 @@ def matmul_reduce_scatter(
     lead[0] //= group.size()
     out = _rs_2d(_aligned(_flat(A, scatter_dim)), _aligned(B), k, n, b_t, group)
     # Contiguous like the Meta kernel's output: a copy only for a batch scattered on a dim after the first.
+    return out.view(*lead, -1).movedim(0, scatter_dim).contiguous()
+
+
+def matmul_reduce_scatter_scaled(
+    A, B, A_scale, B_scale, reduce_op, scatter_dim, group_name
+) -> torch.Tensor:
+    """symm_mem::fused_scaled_matmul_reduce_scatter for a call rs_scaled_supported() admits."""
+    group = c10d._resolve_process_group(group_name)
+    k, n, b_t = _rs_meta(A, B, reduce_op, scatter_dim, group.size(), FP8)
+    lead = list(A.movedim(scatter_dim, 0).shape[:-1])
+    lead[0] //= group.size()
+    a = _aligned(_flat(A, scatter_dim))
+    sa = _row_scales(A_scale, A, scatter_dim, a.shape[0], 1, 0)
+    sb = _col_scales(B_scale, n, A.device)
+    out = _rs_2d(a, _aligned(B), k, n, b_t, group, sa, sb)
     return out.view(*lead, -1).movedim(0, scatter_dim).contiguous()
